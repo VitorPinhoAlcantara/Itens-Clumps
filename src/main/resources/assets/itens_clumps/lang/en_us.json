@@ -1,2 +1,4 @@
 {
+  "commands.itens_clumps.radius.query": "Item merge radius is %s blocks",
+  "commands.itens_clumps.radius.set": "Item merge radius set to %s blocks"
 }
