@@ -1,13 +1,23 @@
 package org.topiinho.itensclumps;
 
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.Level;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.tick.EntityTickEvent;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 
@@ -18,7 +28,8 @@ public class ClumpHandler {
     private static final int INFINITE_PICKUP_DELAY = 32767;
     private static final int INFINITE_LIFETIME = -32768;
     private static final int MERGE_INTERVAL = 20;
-    private static final double MERGE_RADIUS = 2.0;
+    private static final int MOVING_MERGE_INTERVAL = 2;
+    private static final TagKey<Item> NO_CLUMP = TagKey.create(Registries.ITEM, ResourceLocation.fromNamespaceAndPath(ItensClumps.MODID, "no_clump"));
 
     @SubscribeEvent
     public static void onItemJoinLevel(EntityJoinLevelEvent event) {
@@ -26,17 +37,15 @@ public class ClumpHandler {
             return;
         }
 
-        if (!(event.getEntity() instanceof ItemEntity newItemEntity) || newItemEntity.getClass() != ItemEntity.class || !canClump(newItemEntity)) {
+        if (!(event.getEntity() instanceof ItemEntity entity) || entity.getClass() != ItemEntity.class || !canClump(entity)) {
             return;
         }
 
-        ItemEntity existing = findMergeCandidate(newItemEntity);
-        if (existing == null) {
-            return;
+        List<ItemEntity> nearby = findNearby(entity);
+        nearby.removeIf(other -> other.tickCount > 0 || other.pickupDelay != entity.pickupDelay);
+        if (!nearby.isEmpty() && mergeInto(biggest(nearby), List.of(entity))) {
+            event.setCanceled(true);
         }
-
-        mergeInto(existing, newItemEntity);
-        event.setCanceled(true);
     }
 
     @SubscribeEvent
@@ -45,80 +54,120 @@ public class ClumpHandler {
             return;
         }
 
+        if (entity instanceof ClumpItemEntity) {
+            speedUpCreateFan(entity);
+        }
+
         if (!isClumpable(entity) || !canClump(entity)) {
             return;
         }
 
-        if ((entity.tickCount + entity.getId()) % MERGE_INTERVAL != 0) {
-            return;
+        boolean moved = entity.getX() != entity.xo || entity.getY() != entity.yo || entity.getZ() != entity.zo;
+        int interval = moved ? MOVING_MERGE_INTERVAL : MERGE_INTERVAL;
+        if ((entity.tickCount + entity.getId()) % interval == 0) {
+            mergeAround(entity);
         }
-
-        ItemEntity other = findMergeCandidate(entity);
-        if (other == null) {
-            return;
-        }
-
-        ItemEntity target = entity.getItem().getCount() >= other.getItem().getCount() ? entity : other;
-        ItemEntity source = target == entity ? other : entity;
-
-        mergeInto(target, source);
-        source.discard();
     }
 
-    private static ItemEntity findMergeCandidate(ItemEntity entity) {
-        List<ItemEntity> nearby = entity.level().getEntitiesOfClass(ItemEntity.class, entity.getBoundingBox().inflate(MERGE_RADIUS));
+    private static void mergeAround(ItemEntity entity) {
+        List<ItemEntity> group = findNearby(entity);
+        group.add(entity);
+        mergeInto(biggest(group), group);
+    }
 
-        for (ItemEntity other : nearby) {
-            if (other != entity && canMerge(entity, other)) {
-                return other;
+    private static List<ItemEntity> findNearby(ItemEntity entity) {
+        return entity.level().getEntitiesOfClass(
+                ItemEntity.class,
+                mergeArea(entity).minmax(new AABB(entity.blockPosition())),
+                other -> other != entity && canMerge(entity, other) && canReach(entity, other));
+    }
+
+    private static ItemEntity biggest(List<ItemEntity> entities) {
+        return Collections.max(entities, Comparator.comparingInt(entity -> entity.getItem().getCount()));
+    }
+
+    private static boolean mergeInto(ItemEntity target, List<ItemEntity> sources) {
+        List<ItemEntity> absorbed = new ArrayList<>();
+        long total = target.getItem().getCount();
+        int age = target.age;
+        int lifespan = target.lifespan;
+
+        for (ItemEntity other : sources) {
+            int count = other.getItem().getCount();
+            if (other == target || total + count > Integer.MAX_VALUE || !canReach(target, other)) {
+                continue;
             }
+
+            total += count;
+            age = Math.min(age, other.age);
+            lifespan = Math.max(lifespan, other.lifespan);
+            absorbed.add(other);
         }
 
-        return null;
+        boolean needsClump = !(target instanceof ClumpItemEntity) && total > target.getItem().getMaxStackSize();
+        if (absorbed.isEmpty() && !needsClump) {
+            return false;
+        }
+
+        ItemEntity result = resize(target, (int) total);
+        if (result == null) {
+            return false;
+        }
+
+        result.age = age;
+        result.lifespan = lifespan;
+        absorbed.forEach(ItemEntity::discard);
+        if (result != target) {
+            target.discard();
+        }
+        return !absorbed.isEmpty();
+    }
+
+    private static AABB mergeArea(ItemEntity entity) {
+        double radius = Config.MERGE_RADIUS.get();
+        return entity.getBoundingBox().inflate(radius, radius - Config.VANILLA_RADIUS, radius);
+    }
+
+    private static boolean canReach(ItemEntity entity, ItemEntity other) {
+        AABB vanillaArea = entity.getBoundingBox().inflate(Config.VANILLA_RADIUS, 0.0, Config.VANILLA_RADIUS);
+        if (vanillaArea.intersects(other.getBoundingBox())) {
+            return true;
+        }
+
+        if (!entity.blockPosition().equals(other.blockPosition()) && !mergeArea(entity).intersects(other.getBoundingBox())) {
+            return false;
+        }
+
+        ClipContext ray = new ClipContext(
+                entity.getBoundingBox().getCenter(),
+                other.getBoundingBox().getCenter(),
+                ClipContext.Block.COLLIDER,
+                ClipContext.Fluid.NONE,
+                entity);
+        return entity.level().clip(ray).getType() == HitResult.Type.MISS;
+    }
+
+    private static ItemEntity resize(ItemEntity target, int total) {
+        ItemStack stack = target.getItem().copyWithCount(total);
+        if (target instanceof ClumpItemEntity || total <= stack.getMaxStackSize()) {
+            target.setItem(stack);
+            return target;
+        }
+
+        ClumpItemEntity clump = new ClumpItemEntity(ModEntityTypes.CLUMP_ENTITY.get(), target.level());
+        clump.setPos(target.position());
+        clump.setDeltaMovement(target.getDeltaMovement());
+        clump.setItem(stack);
+        clump.setTarget(target.target);
+        clump.pickupDelay = target.pickupDelay;
+        return target.level().addFreshEntity(clump) ? clump : null;
     }
 
     private static boolean canMerge(ItemEntity entity, ItemEntity other) {
-        if (!isClumpable(other) || !canClump(other)) {
-            return false;
-        }
-
-        if (!Objects.equals(entity.target, other.target)) {
-            return false;
-        }
-
-        ItemStack stack = entity.getItem();
-        ItemStack otherStack = other.getItem();
-        if (!ItemStack.isSameItemSameComponents(stack, otherStack)) {
-            return false;
-        }
-
-        return (long) stack.getCount() + otherStack.getCount() <= Integer.MAX_VALUE;
-    }
-
-    private static void mergeInto(ItemEntity target, ItemEntity source) {
-        ItemStack targetStack = target.getItem();
-        int total = targetStack.getCount() + source.getItem().getCount();
-        ItemStack mergedStack = targetStack.copyWithCount(total);
-        int pickupDelay = Math.max(target.pickupDelay, source.pickupDelay);
-        int age = Math.min(target.age, source.age);
-
-        if (target instanceof ClumpItemEntity || total <= targetStack.getMaxStackSize()) {
-            target.setItem(mergedStack);
-            target.pickupDelay = pickupDelay;
-            target.age = age;
-            return;
-        }
-
-        Level level = target.level();
-        ClumpItemEntity clump = new ClumpItemEntity(ModEntityTypes.CLUMP_ENTITY.get(), level);
-        clump.setPos(target.position());
-        clump.setDeltaMovement(target.getDeltaMovement());
-        clump.setItem(mergedStack);
-        clump.setTarget(target.target);
-        clump.pickupDelay = pickupDelay;
-        clump.age = age;
-        target.discard();
-        level.addFreshEntity(clump);
+        return isClumpable(other)
+                && canClump(other)
+                && Objects.equals(entity.target, other.target)
+                && ItemStack.isSameItemSameComponents(entity.getItem(), other.getItem());
     }
 
     private static boolean isClumpable(ItemEntity entity) {
@@ -134,7 +183,27 @@ public class ClumpHandler {
                 && entity.pickupDelay != INFINITE_PICKUP_DELAY
                 && entity.age != INFINITE_LIFETIME
                 && entity.age < LIFETIME
+                && !entity.getItem().isDamaged()
+                && !entity.getItem().is(NO_CLUMP)
                 && !hasModData(entity);
     }
 
+    private static void speedUpCreateFan(ItemEntity entity) {
+        if (!hasModData(entity)) {
+            return;
+        }
+
+        CompoundTag processing = entity.persistentData.getCompound("CreateData").getCompound("Processing");
+        String type = processing.getString("Type");
+        if (type.isEmpty() || type.equals(processing.getString("ClumpScaledType"))) {
+            return;
+        }
+
+        int groups = (entity.getItem().getCount() - 1) / 16 + 1;
+        int normalGroups = (entity.getItem().getMaxStackSize() - 1) / 16 + 1;
+        if (groups > normalGroups && processing.getInt("Time") > 0) {
+            processing.putInt("Time", processing.getInt("Time") / groups * normalGroups);
+        }
+        processing.putString("ClumpScaledType", type);
+    }
 }

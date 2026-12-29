@@ -9,17 +9,32 @@ Vanilla Minecraft already merges nearby dropped items of the same type, but it s
 ## What this mod does
 
 - Ground items of the same type merge into **one single stack**, with no upper limit on the count.
-- Merging happens **instantly** when an item lands near an existing pile, and is also **rechecked periodically** so items that drift close together over time (falling, sliding, water flow) still merge.
+- Items dropped at the same moment (a broken chest, a death, an emptied inventory) merge **instantly**. Items that are moving are checked every 2 ticks, and still ones every second.
+- Piles larger than a normal stack show their item count above them when you are within 12 blocks and have a clear view.
+- Hoppers and mobs take one normal stack at a time from a pile.
 - **Inventories are never affected.** Picking up a giant pile still fills your inventory in normal-sized stacks (64, 16, 1...), exactly like vanilla.
+
+## Configuration
+
+`config/itens_clumps-common.toml`
+
+- `mergeRadius` (default `1.5`, from `0.5` to `16`): how far apart items can be and still merge. `0.5` is the vanilla distance. Beyond it, items only merge if there is no solid block between them.
+
+Operators can change it in game with `/itensclumps radius <blocks>`. It takes effect immediately and is saved to the config file. `/itensclumps radius` shows the current value.
+
+Items in the `itens_clumps:no_clump` item tag are never merged by this mod. Datapacks and modpacks can add to it.
 
 ## Compatibility
 
 - Requires installation on **both client and server** (needed for a custom entity used for stacks larger than the vanilla limit).
 - Items belonging to other mods that use their own custom item-entity type are **left untouched**, they simply won't be merged by this mod, but nothing about them is modified or broken.
 - Ground items that another mod has attached its own data to (for example, items being processed by a Create fan) are **never merged**, so in-world processing from other mods keeps working as intended.
+- A pile in front of a **Create** fan is processed in the time of one normal stack.
+- **Applied Energistics 2** charged certus quartz and singularities are in `no_clump`, so in-world crafts still run in parallel.
 
 ## Known limitations
 
+- Damaged items are never merged.
 - `/kill @e[type=item]` will **not** remove oversized merged piles, since they use a different entity type once they grow past the normal stack limit. Use `/kill @e[type=itens_clumps:clump_item]` instead.
 - If this mod is removed from a world, any oversized pile that was on the ground **at that exact moment** will be lost when the chunk is reloaded, since the game no longer recognizes the custom entity type. Regular-sized item stacks are completely unaffected.
 
